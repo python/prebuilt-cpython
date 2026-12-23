@@ -64,7 +64,8 @@ python3 ../prebuilt-cpython/fixup.py dist/
 - The interpreter starts
 - `sys` and `sysconfig` paths point inside the moved tree
 - A shared build loads libpython from inside the moved tree, not from the original install
-- No installed file still mentions the old prefix
+- No installed file still mentions the old prefix, except where the moved tree doesn't use it (a warning)
+- Which installed files name the source or build directory (a warning)
 - A few stdlib extension modules still work (ones that already fail in the build directory are skipped)
 - Every stdlib extension module that imports in the build directory still imports, from inside the moved tree
 - Those paths are still right when Python is run through a symlink
@@ -73,7 +74,7 @@ python3 ../prebuilt-cpython/fixup.py dist/
 - A C extension builds against it and imports
 - Native files don't link against libraries outside the moved tree
 
-Each check prints `PASS`, `FAIL`, or `SKIP` (in color on a terminal, unless `NO_COLOR` is set). Some checks fail today. That's expected: they show what CPython still needs to fix.
+Each check prints `PASS`, `FAIL`, `WARN` or `SKIP` (in color on a terminal, unless `NO_COLOR` is set). A `FAIL` shows something CPython still needs to fix. A `WARN` is for something that doesn't stop the moved tree from working, like a build-time path that is only kept as a fallback. Only a `FAIL` makes the command exit with an error.
 
 ```shell
 ../prebuilt-cpython/relocatable.py test
