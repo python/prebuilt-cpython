@@ -28,6 +28,11 @@ PLACEHOLDER = "/the/knights/who/say/ni".ljust(255, "i")
 SHEBANG = re.compile(
     rb"#!(%s/bin/python[^/\s]*)\n" % re.escape(os.fsencode(PLACEHOLDER))
 )
+# What pip writes in its scripts when that line would be too long.
+SH_SHEBANG = re.compile(
+    rb"#!/bin/sh\n'''exec' (%s/bin/python[^/\s]*) \"\$0\" \"\$@\"\n' '''\n"
+    % re.escape(os.fsencode(PLACEHOLDER))
+)
 # Linux before 5.1 truncates a longer "#!" line.
 SHEBANG_LIMIT = 127
 
@@ -39,13 +44,14 @@ def fix_shebang(contents: bytes, placeholder: bytes, prefix: bytes) -> bytes:
     length is limited. Such a script is run by /bin/sh instead, with a
     first statement that the shell reads as `exec` and Python as a string.
     """
-    match = SHEBANG.match(contents)
+    match = SHEBANG.match(contents) or SH_SHEBANG.match(contents)
     if match is None:
         return contents
     python = match[1].replace(placeholder, prefix)
+    script = contents[match.end() :]
     if not re.search(rb"\s", python) and len(python) + 2 <= SHEBANG_LIMIT:
-        return contents
-    return b"#!/bin/sh\n'exec' '%s' \"$0\" \"$@\"\n" % python + contents[match.end() :]
+        return b"#!%s\n" % python + script
+    return b"#!/bin/sh\n'exec' '%s' \"$0\" \"$@\"\n" % python + script
 
 
 def fixup(tree: pathlib.Path) -> tuple[list[pathlib.Path], list[pathlib.Path]]:
