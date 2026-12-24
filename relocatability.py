@@ -32,7 +32,12 @@ STDLIB_PROBES = {
 }
 
 # ANSI colors for each status in human-readable output.
-STATUS_COLORS = {"PASS": "\033[32m", "FAIL": "\033[31m", "SKIP": "\033[33m"}
+STATUS_COLORS = {
+    "PASS": "\033[32m",
+    "FAIL": "\033[31m",
+    "WARN": "\033[35m",
+    "SKIP": "\033[33m",
+}
 RESET_COLOR = "\033[0m"
 
 # Prints the file the C API was loaded from: libpython for a shared build,
@@ -142,8 +147,28 @@ class CheckFailed(Exception):
         self.details = list(details)
 
 
+class CheckWarned(CheckFailed):
+    """A check found something that doesn't stop the moved tree from working."""
+
+
 class CheckSkipped(Exception):
     """A check couldn't run."""
+
+
+@dataclasses.dataclass(slots=True)
+class TreeScan:
+    """What a search of the installed files for build-time paths found."""
+
+    files_checked: int = 0
+    # Failures whatever the path is, like a broken symlink.
+    broken: list[str] = dataclasses.field(default_factory=list)
+    # The old prefixes found in each file.
+    prefixes: dict[pathlib.Path, list[str]] = dataclasses.field(default_factory=dict)
+    # Mentions of the source and build directories in each file.
+    build_paths: dict[pathlib.Path, list[str]] = dataclasses.field(
+        default_factory=dict
+    )
+    binaries: set[pathlib.Path] = dataclasses.field(default_factory=set)
 
 
 def sanitized_environment() -> dict[str, str]:
@@ -345,6 +370,7 @@ class RelocatabilityHarness:
     results: list[CheckResult]
     python: pathlib.Path | None
     snapshot: dict[str, Any] | None
+    tree_scan: TreeScan | None
 
     def __init__(
         self,
@@ -370,6 +396,7 @@ class RelocatabilityHarness:
         self.results = []
         self.python = None
         self.snapshot = None
+        self.tree_scan = None
 
     def run(self) -> list[CheckResult]:
         """Run all the checks and return their results."""
@@ -377,6 +404,7 @@ class RelocatabilityHarness:
         self._check("runtime.paths", self._check_runtime_paths)
         self._check("runtime.libpython", self._check_libpython)
         self._check("metadata.prefix-leaks", self._check_prefix_leaks)
+        self._check("metadata.build-paths", self._check_build_paths)
         self._check("metadata.build-details", self._check_build_details)
         self._check("developer.python-config", self._check_python_config)
         self._check("developer.pkg-config", self._check_pkg_config)
@@ -401,7 +429,8 @@ class RelocatabilityHarness:
         except CheckSkipped as exc:
             self.results.append(CheckResult(name, "SKIP", str(exc)))
         except CheckFailed as exc:
-            self.results.append(CheckResult(name, "FAIL", exc.summary, exc.details))
+            status = "WARN" if isinstance(exc, CheckWarned) else "FAIL"
+            self.results.append(CheckResult(name, status, exc.summary, exc.details))
         except Exception as exc:
             self.results.append(
                 CheckResult(name, "FAIL", f"unexpected {type(exc).__name__}: {exc}")
@@ -565,17 +594,19 @@ class RelocatabilityHarness:
             )
         return f"the C API is loaded from {result['path']}"
 
-    def _check_prefix_leaks(self) -> str:
-        binary_needles = {
+    def _scan_tree(self) -> TreeScan:
+        """Search the installed files for build-time paths, once."""
+        if self.tree_scan is not None:
+            return self.tree_scan
+        prefixes = {
             os.fsencode(prefix): label
             for prefix, label in self._stale_prefixes().items()
         }
-        text_needles = dict(binary_needles)
-        text_needles[os.fsencode(self.source_dir)] = "CPython source directory"
-        text_needles[os.fsencode(self.build_dir)] = "CPython build directory"
-        failures: list[str] = []
-        leaking: set[pathlib.Path] = set()
-        files_checked = 0
+        build_paths = {
+            os.fsencode(self.source_dir): "CPython source directory",
+            os.fsencode(self.build_dir): "CPython build directory",
+        }
+        scan = TreeScan()
         for path in self.root.walk():
             root, _, filenames = path
             for filename in filenames:
@@ -583,42 +614,107 @@ class RelocatabilityHarness:
                 if candidate.is_symlink():
                     target = os.readlink(candidate)
                     if not candidate.exists():
-                        failures.append(f"{candidate}: broken symlink to {target!r}")
-                        leaking.add(candidate)
-                    for needle, label in text_needles.items():
-                        if os.fsdecode(needle) in target:
-                            failures.append(f"{candidate}: symlink contains {label}")
-                            leaking.add(candidate)
+                        scan.broken.append(f"{candidate}: broken symlink to {target!r}")
+                    scan.broken.extend(
+                        f"{candidate}: symlink contains {label}"
+                        for needle, label in (prefixes | build_paths).items()
+                        if os.fsdecode(needle) in target
+                    )
                     continue
                 if candidate.suffix in {".a", ".pyc"}:
                     continue
-                files_checked += 1
+                scan.files_checked += 1
                 try:
                     contents = candidate.read_bytes()
                 except OSError as exc:
-                    failures.append(f"{candidate}: could not read: {exc}")
-                    leaking.add(candidate)
+                    scan.broken.append(f"{candidate}: could not read: {exc}")
                     continue
-                needles = binary_needles if b"\0" in contents[:8192] else text_needles
                 found = [
-                    label for needle, label in needles.items() if needle in contents
+                    label for needle, label in prefixes.items() if needle in contents
                 ]
                 if found == ["configured prefix"] and self._is_verbatim_source_copy(
                     candidate
                 ):
-                    continue
-                failures.extend(f"{candidate}: contains {label}" for label in found)
+                    found = []
                 if found:
-                    leaking.add(candidate)
+                    scan.prefixes[candidate] = found
+                if b"\0" in contents:
+                    scan.binaries.add(candidate)
+                    continue
+                found = [
+                    label for needle, label in build_paths.items() if needle in contents
+                ]
+                if found:
+                    scan.build_paths[candidate] = found
+        self.tree_scan = scan
+        return scan
+
+    def _unused_prefix_reason(self, path: pathlib.Path, binary: bool) -> str | None:
+        """Return why the moved tree doesn't use the old prefix in *path*, if so."""
+        relative = path.relative_to(self.root)
+        name = path.name
+        in_bin = relative.parts[0] == "bin"
+        if binary:
+            if (in_bin and name.startswith("python3")) or name.startswith("libpython"):
+                return "compiled in as a fallback"
+            return None
+        if (
+            name.startswith(("_sysconfigdata_", "_sysconfig_vars_"))
+            or (name == "Makefile" and path.parent.name.startswith("config-"))
+        ):
+            return "build-time data; runtime.paths checks what sysconfig reports"
+        if in_bin and name.startswith("python3") and name.endswith("-config"):
+            with path.open("rb") as file:
+                first_line = file.readline()
+            # The shell script works out where it is; a "#!" line can't.
+            stale = map(os.fsencode, self._stale_prefixes())
+            if not any(prefix in first_line for prefix in stale):
+                return "the script finds the prefix it runs from"
+        return None
+
+    def _check_prefix_leaks(self) -> str:
+        scan = self._scan_tree()
+        failures = list(scan.broken)
+        failing = {line.partition(": ")[0] for line in failures}
+        unused: list[str] = []
+        for path, labels in scan.prefixes.items():
+            reason = self._unused_prefix_reason(path, path in scan.binaries)
+            if reason is None:
+                failures.extend(f"{path}: contains {label}" for label in labels)
+                failing.add(os.fspath(path))
+            else:
+                unused.extend(
+                    f"{path}: contains {label} ({reason})" for label in labels
+                )
         if failures:
             shown = failures[:50]
             if len(failures) > len(shown):
                 shown.append(f"... and {len(failures) - len(shown)} more")
             raise CheckFailed(
-                f"{len(leaking)} installed file(s) retain a pre-move prefix",
+                f"{len(failing)} installed file(s) retain a pre-move prefix",
                 shown,
             )
-        return f"scanned {files_checked} installed files"
+        if unused:
+            raise CheckWarned(
+                f"{len(scan.prefixes)} installed file(s) keep a pre-move prefix "
+                "that the moved tree doesn't use",
+                unused,
+            )
+        return f"scanned {scan.files_checked} installed files"
+
+    def _check_build_paths(self) -> str:
+        scan = self._scan_tree()
+        if scan.build_paths:
+            raise CheckWarned(
+                f"{len(scan.build_paths)} installed file(s) name the source or "
+                "build directory",
+                [
+                    f"{path}: contains {label}"
+                    for path, labels in scan.build_paths.items()
+                    for label in labels
+                ],
+            )
+        return "no installed file names the source or build directory"
 
     def _check_build_details(self) -> str:
         files = list(self.root.rglob("build-details.json"))
@@ -1029,11 +1125,12 @@ def render_results(
         lines.extend(f"     {line}" for line in result.details)
     counts = {
         status: sum(result.status == status for result in results)
-        for status in ("PASS", "FAIL", "SKIP")
+        for status in ("PASS", "FAIL", "WARN", "SKIP")
     }
     lines.append(
         "Summary: "
-        f"{counts['PASS']} passed, {counts['FAIL']} failed, {counts['SKIP']} skipped"
+        f"{counts['PASS']} passed, {counts['FAIL']} failed, "
+        f"{counts['WARN']} warned, {counts['SKIP']} skipped"
     )
     return "\n".join(lines)
 

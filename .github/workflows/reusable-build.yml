@@ -100,7 +100,7 @@ jobs:
         run: |
           import json, os
 
-          colours = {"PASS": "🟢", "FAIL": "🔴", "SKIP": "🟡"}
+          colours = {"PASS": "🟢", "FAIL": "🔴", "WARN": "🟠", "SKIP": "🟡"}
 
           lines = []
           tables = {"test": "results.json", "test --no-fixup": "results-no-fixup.json"}
