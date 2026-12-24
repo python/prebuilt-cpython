@@ -380,6 +380,7 @@ class RelocatabilityHarness:
         self._check("metadata.build-details", self._check_build_details)
         self._check("developer.python-config", self._check_python_config)
         self._check("developer.pkg-config", self._check_pkg_config)
+        self._check("developer.pip", self._check_pip)
         for module in STDLIB_PROBES:
             self._check(
                 f"stdlib.{module}",
@@ -689,6 +690,36 @@ class RelocatabilityHarness:
             failures.extend(errors)
             raise CheckFailed("python-config reports stale paths", failures)
         return "python-config reports the relocated prefix"
+
+    def _check_pip(self) -> str:
+        scripts = sorted(self.root.glob("bin/pip3*"))
+        if not scripts:
+            raise CheckSkipped("pip is not installed")
+        failures = []
+        for script in scripts:
+            try:
+                completed = self._run([script, "--version"])
+            except OSError:
+                # The error names the script, but it's the interpreter on
+                # its first line that is missing.
+                with script.open(encoding="utf-8", errors="replace") as file:
+                    failures.append(f"{script}: can't run: {file.readline().strip()}")
+                continue
+            # "pip 26.0 from /path/to/site-packages/pip (python 3.16)"
+            match = re.fullmatch(
+                r"pip \S+ from (.+) \(python \S+\)", completed.stdout.strip()
+            )
+            if completed.returncode or match is None:
+                output = (completed.stderr or completed.stdout).strip()
+                failures.append(f"{script}: exit {completed.returncode}: {output}")
+            elif not path_is_within(match[1], self.root):
+                failures.append(f"{script}: runs pip from {match[1]!r}")
+        if failures:
+            raise CheckFailed(
+                "pip's scripts don't run from the relocated tree", failures
+            )
+        names = ", ".join(script.name for script in scripts)
+        return f"{names} run pip from the relocated tree"
 
     def _check_pkg_config(self) -> str:
         tool = shutil.which("pkg-config") or shutil.which("pkgconf")

@@ -302,9 +302,10 @@ def run_gather(
         prefix=".gather-", dir=output_dir.parent
     ) as staging:
         # The top-level `install` target (unlike `commoninstall`) also
-        # installs build-details.json and the unversioned bininstall links.
+        # installs build-details.json, the unversioned bininstall links and
+        # pip.
         subprocess.run(
-            ["make", "-s", "install", "ENSUREPIP=no", f"DESTDIR={staging}"],
+            ["make", "-s", "install", f"DESTDIR={staging}"],
             cwd=build_dir,
             check=True,
             stdout=log_file,
