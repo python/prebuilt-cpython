@@ -637,7 +637,7 @@ class RelocatabilityHarness:
                     found = []
                 if found:
                     scan.prefixes[candidate] = found
-                if b"\0" in contents[:8192]:
+                if b"\0" in contents:
                     scan.binaries.add(candidate)
                     continue
                 found = [
