@@ -69,6 +69,7 @@ python3 ../prebuilt-cpython/fixup.py dist/
 - A few stdlib extension modules still work (ones that already fail in the build directory are skipped)
 - Every stdlib extension module that imports in the build directory still imports, from inside the moved tree
 - Those paths are still right when Python is run through a symlink
+- Python still finds its standard library when it's started with an `argv[0]` that doesn't lead to it
 - A venv created from it works
 - `build-details.json`, `python-config` and `pkg-config` (when installed) give paths inside the moved tree
 - The `pip3` scripts run pip from inside the moved tree

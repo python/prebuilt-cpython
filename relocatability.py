@@ -416,6 +416,7 @@ class RelocatabilityHarness:
             )
         self._check("stdlib.extensions", self._check_extensions)
         self._check("runtime.symlink", self._check_symlink)
+        self._check("runtime.argv0", self._check_argv0)
         self._check("runtime.venv", self._check_venv)
         self._check("developer.c-extension", self._check_c_extension)
         self._check("loader.paths", self._check_loader_paths)
@@ -472,12 +473,14 @@ class RelocatabilityHarness:
         *,
         cwd: pathlib.Path | None = None,
         env: dict[str, str] | None = None,
+        executable: pathlib.Path | None = None,
         timeout: int = TIMEOUT,
     ) -> subprocess.CompletedProcess[str]:
         args = [os.fspath(part) for part in command]
         try:
             return subprocess.run(
                 args,
+                executable=executable,
                 cwd=cwd or self.work_dir,
                 env=env or self.env,
                 text=True,
@@ -925,6 +928,41 @@ class RelocatabilityHarness:
                 failures,
             )
         return "paths resolve inside the relocated tree when run through a symlink"
+
+    def _check_argv0(self) -> str:
+        """Start the interpreter with an argv[0] that doesn't lead to it."""
+        if self.python is None:
+            raise CheckSkipped("the relocated interpreter did not start")
+        # A directory for PATH with another program called python3.
+        other = self.work_dir / "argv0" / "python3"
+        other.parent.mkdir(exist_ok=True)
+        other.write_text("#!/bin/sh\n")
+        other.chmod(0o755)
+        failures = []
+        for argv0, label in {
+            "nonexistent": "a name that isn't on PATH",
+            "/nonexistent/python3": "a path that doesn't exist",
+            "python3": "the name of another program on PATH",
+        }.items():
+            # sys.executable can still be wrong (python/cpython#124241).
+            completed = self._run(
+                [argv0, "-I", "-c", "import sys; print(sys.prefix)"],
+                executable=self.python,
+                env=self.env | {"PATH": os.fspath(other.parent)},
+            )
+            prefix = completed.stdout.strip()
+            if completed.returncode:
+                error = completed.stderr.partition("\n")[0]
+                failures.append(f"{label}: exit {completed.returncode}: {error}")
+            elif not path_is_within(prefix, self.root):
+                failures.append(f"{label}: sys.prefix={prefix!r}")
+        if failures:
+            raise CheckFailed(
+                "the standard library isn't found when argv[0] doesn't lead "
+                "to the interpreter",
+                failures,
+            )
+        return "the standard library is found whatever argv[0] is"
 
     def _check_venv(self) -> str:
         venv = self.work_dir / "relocated-venv"
